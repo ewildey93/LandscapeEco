@@ -8,8 +8,10 @@ library(tidyr)
 library(terra)
 library(landscapemetrics)
 library(purrr)
-library(MASS)
 library(car)
+library(ggplot2)
+library(fastDummies)
+library(emmeans)
 
 # Enable caching so you don't re-download the shapefile every session
 options(tigris_use_cache = TRUE)
@@ -27,13 +29,15 @@ sppmanyregions <- sppregions%>%filter(nregions >= 12)
 #ecological specialization index
 regionsandtraits <- regionalhiprob%>%group_by(species)%>%mutate(nregions=n())%>%filter(nregions>1)%>%
   left_join(., speciestraits[,c("common_name", "order" ,"family", "habitat","nesting_habitat", "foraging_habitat", "ecological_specialization_index")], by=join_by("species"=="common_name"))
+regionsandtraits <- regional%>%group_by(species)%>%mutate(nregions=n())%>%
+  left_join(., speciestraits[,c("common_name", "order" ,"family", "habitat","nesting_habitat", "foraging_habitat", "ecological_specialization_index")], by=join_by("species"=="common_name"))
 unique(regionsandtraits$species)
 table(regionsandtraits$family)
 
 # Sittidae <- regionsandtraits%>%filter(family=="Sittidae")
 # Parulidae <- regionsandtraits%>%filter(family=="Parulidae")
 sppmanyregions2 <- regionsandtraits%>%filter(species %in% sppmanyregions$species)
-table(sppmanyregions2$primary_lifestyle)
+hist(sppmanyregions2$ecological_specialization_index)
 
 #read in bird conservation regions
 bcrs <- list.files(path = "./Final_Project/Scale_Of_Effect_Data/SoE_BCR_shapefiles", pattern = "\\.shp$",
@@ -59,7 +63,7 @@ us_states <- states(cb = TRUE, resolution = "20m")
 sppmanyregionslong <- sppmanyregions2%>%
   pivot_longer(., cols=starts_with("mscale"), names_to = "habitattype", names_prefix = "mscale_", values_to = "SOE")%>%
   drop_na()%>%group_by(bcr)%>%add_count()%>%filter(n>10)%>%select(-n)%>%ungroup()%>%group_by(species)%>%
-  add_count()%>%filter(n>10)%>%select(-n)
+  add_count()%>%filter(n>10)%>%dplyr::select(-n)
 #Precip, net primary productivity, temperature, global human modification, protected areas?, cropland?
 #get only BCRs from the dataset
 bcrstudyarea <- bcrs_list[tolower(gsub(x=names(bcrs_list), pattern = " |/|-|_", replacement="")) %in% unique(sppmanyregionslong$bcr)]
@@ -74,8 +78,8 @@ lcBCRfiles <- list.files("C:/Users/eliwi/Documents/GeoSpatial", pattern = "clipp
 lcBCRlist <- sprc(lapply(lcBCRfiles, function (x) rast(x)))
 lcBCR <- merge(lcBCRlist)
 plot(lcBCR)
-
-
+coltab(lcBCR)
+lcUrban <- classify(lcBCR, matrix(c(17, 1), ncol = 2), others = 0)
 
 # 2. Ensure both layers share the exact same projected CRS (in meters)
 polys <- st_transform(BCRs, crs(lcBCR))
@@ -100,82 +104,295 @@ ai_results <- map_dfr(seq_len(nrow(polys)), function(i) {
   return(res)
 })
 
+ai_urban <- map_dfr(seq_len(nrow(polys)), function(i) {
+  single_poly <- polys[i, ]
+  r_sub <- crop(lcUrban, vect(single_poly))
+  res <- sample_lsm(landscape = r_sub, y = single_poly, what = "lsm_l_ai", plot_id=)
+  res$plot_id <- i
+  
+  gc() # Clear memory after each polygon
+  return(res)
+})
+
 # 5. (Optional) Join the results back to your original polygon attributes
+ai_results <- ai_results%>%rename("aggregationidx"="value")
+ai_urban <- ai_urban%>%rename("aiurban"="value")
+
 polys_with_ai <- polys %>%
   mutate(plot_id = row_number()) %>%
-  left_join(ai_results, by = "plot_id")
+  left_join(ai_results[,c("aggregationidx", "plot_id")], by = "plot_id")%>%
+  left_join(ai_urban[,c("aiurban", "plot_id")], by= "plot_id")
 
 BCRS.envcovs <- left_join(polys_with_ai, env.covs)
-BCRS.envcovs2 <- BCRS.envcovs%>%select("bcr_lbl", "BCR", "metric", "value", ends_with(c("_mean", "_stdDev")))%>%
-  st_drop_geometry()%>%rename("aggregationidx"="value")%>%group_by(bcr_lbl, BCR)%>%select(-metric)%>%
+BCRS.envcovs2 <- BCRS.envcovs%>%select("bcr_lbl", "BCR", "aggregationidx", "aiurban", ends_with(c("_mean", "_stdDev")))%>%
+  st_drop_geometry()%>%group_by(bcr_lbl, BCR)%>%
   summarise(across(.cols = everything(), .fns = ~mean(.x, na.rm=TRUE), .names = "{.col}"))
 #join environmental covariates to species data
 modelingDF <- left_join(sppmanyregionslong, BCRS.envcovs2, by=join_by("bcr"=="BCR"))
 table(is.na(modelingDF$precip_bio12_stdDev))
-colnames(modelingDF)[14:25] <- gsub(x = colnames(modelingDF)[14:25], pattern = "_[^_]*_", replacement = "")
-modelingDF <- modelingDF%>%mutate(across(.cols = contains(c("mean", "stdDev")), ~scale(.x), .names = "{.col}_sc"))
+#remove GEE band name from column name
+colnames(modelingDF)[15:26] <- gsub(x = colnames(modelingDF)[15:26], pattern = "_[^_]*_", replacement = "")
+modelingDF <- modelingDF%>%mutate(across(.cols = contains(c("aggregation", "aiurba","mean", "stdDev")), ~scale(.x), .names = "{.col}_sc"))
+modelingDF$synanthrope <- ifelse(modelingDF$habitat == "Human Modified", 1, 0)
+saveRDS(modelingDF, "./Final_Project/modelingDF.rds")
+modelingDF <- readRDS("./Final_Project/modelingDF.rds")
+
+#split dataset into urban adapted vs urban avoiders
+urbanbirds <- modelingDF%>%filter(habitat == "Human Modified")
+nonurbanbirds <- modelingDF%>%filter(habitat != "Human Modified")
+
+
+nobsBCR <- modelingDF%>%ungroup()%>%add_count(bcr, name = "nobs")%>%distinct(bcr, nobs)
+BCRS.envcovs <- BCRS.envcovs%>%left_join(., nobsBCR, by=join_by(BCR == bcr))
+##############################################################################################################
+####                                        plotting env. variables                                       ####
+##############################################################################################################
+
+
+colnames(BCRS.envcovs)
+
+
+plot(BCRS.envcovs["GHM_gHM_mean"], main=NULL, reset = FALSE)
+legend("bottom", title= "GHM Index")
+plot(st_geometry(st_transform(us_states, crs=st_crs(BCRS.envcovs))),  lwd = 1.5, add=TRUE)
+lower48 <- us_states%>%filter(!(NAME %in% c("Alaska", "Hawaii", "Puerto Rico")))%>%st_transform(., crs=st_crs(BCRS.envcovs))
+
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=nobs.y)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Greens", direction = 1) +
+  theme_void() +
+theme(legend.position = "bottom") +
+  labs(fill="# of obs.", title = "Bird Conservation Regions") +
+  theme(legend.key.width = unit(4, "cm"),
+        legend.title = element_text(size = 16, face = "bold"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+
+
+ggsave(filename = "./Final_Project/BCRs.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+
+
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=GHM_gHM_mean)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="GHM", title = "Global Human Modification") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/GHM.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=NPP_Npp_mean)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="NPP", title = "Net Primary Productivity") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/NPP.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=maxtemp_bio05_mean)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="Temp", title = "Maximum Temperature") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/maxtemp.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=meantemp_bio01_mean)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="Temp", title = "Mean Temperature") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/meantemp.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=mintemp_bio06_mean)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="Temp", title = "Minimum Temperature") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/mintemp.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=precip_bio12_mean)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="Precipitation", title = "Precipitation") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/precip.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=aggregationidx)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="Agg Idx", title = "Aggregation Index") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/AI.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+ggplot() +
+  geom_sf(data=BCRS.envcovs, aes(fill=aiurban)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill="Agg Idx", title = "Urban Aggregation Index") +
+  theme(legend.key.width = unit(4, "cm"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/UrbanAI.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+
 ##############################################################################################################
 ####                                     Modeling                                                         ####
 ##############################################################################################################
 #its weird because even though its continuous positive i dont think the values are really that continuous
 m0 <- glmer(SOE ~ 0 + bcr + (1|family), data =modelingDF, family = Gamma(link = "log"))
-m1 <- glmer(SOE ~ 0 + bcr + habitattype +  (1|family) + (1|family:species), data = modelingDF, family = Gamma(link = "log"))
-m2 <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index + (1|family) + (1|family:species), data = modelingDF, family = Gamma(link = "log"))
-m3 <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index + GHMmean_sc + 
-              NPPmean_sc + maxtempmean_sc + meantempmean_sc + mintempmean_sc+ 
-              precipmean_sc+ (1|family) + (1|family:species), 
-            data = modelingDF, family = Gamma(link = "log"))
+m1 <- glmer(SOE ~ 0 +  habitattype + ecological_specialization_index + (1|family) + (1|family:species), data = modelingDF, family = Gamma(link = "log"))
+bcr.model <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index + (1|family) + (1|family:species), data = modelingDF, family = Gamma(link = "log"))
+anova(m1, bcr.model, test = "Chisq")
 
-null_model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + (1|family) + (1|family:species), data =modelingDF, family = Gamma(link = "log"))
-full_model <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index + GHMmean_sc + 
-                      NPPmean_sc + maxtempmean_sc + meantempmean_sc + mintempmean_sc+ precipmean_sc+ 
-                      meantempstdDev_sc + GHMstdDev_sc + NPPstdDev_sc + maxtempstdDev_sc + mintempstdDev_sc +
-                      precipstdDev_sc + (1|family) + (1|family:species), 
-                    data = modelingDF, family = Gamma(link = "log"))
+# Estimated marginal means (group intercepts at average covariate values)
+emm <- emmeans(bcr.model, ~ bcr)
 
+# Pairwise differences with Tukey p-value adjustment (on the link scale)
+pairs(emm)
 
-# try adding each variable in the full model, one by one, to the null model
-addterm(null_model, full_model, sorted=TRUE, test="Chisq")
-
-# NOTE: the order of variables below is an EXAMPLE. At each step, add whichever
-# variable is ranked best by YOUR addterm() output.
-
-# if there is a variable with support, add it to the next model
-m1 <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index +  (1|family) + (1|family:species), 
-            data =modelingDF, family = Gamma(link = "log"), control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
-# check summary, look at the sign and significance of the new variable
-summary(m1)
-
-# now check to see if any new terms provide more empirical support
-addterm(m1, full_model, test="Chisq", sorted=TRUE)
-m2 <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index + mintempstdDev_sc + (1|family) + (1|family:species), 
-            data =modelingDF, family = Gamma(link = "log"), control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
-
-# check vifs with new term. Don't want VIFs > 4...
-# If it is correlated, take it out and move on to the next most important variable in the addterm() result
-vif(glm(SOE ~  bcr + habitattype + ecological_specialization_index + mintempstdDev_sc, data =modelingDF, family = Gamma(link = "log")))
-
-# have any signs flipped from the previous model? Are they similar? Still significant?
-summary(m2)
-
-addterm(m2, full_model, test="Chisq", sorted=TRUE)
-
-m3 <- glmer(SOE ~ 0 + bcr + habitattype + ecological_specialization_index + mintempstdDev_sc +
-              maxtempmean_sc +
-            + (1|family) + (1|family:species), 
-            data =modelingDF, family = Gamma(link = "log"), control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
-vif(glm(SOE ~  bcr + habitattype + ecological_specialization_index + mintempstdDev_sc + maxtempmean_sc, data =modelingDF, family = Gamma(link = "log")))
-summary(m3)
-
-addterm(m3, full_model, test="Chisq", sorted=TRUE)
+# Optional: View group intercepts back-transformed to the response scale (e.g., probabilities)
+summary(emm, type = "response")
 
 
 
-summary(m1)
-summary(m2)
-summary(m3)
-isSingular(m1)
-allFit(m1)
+GHM.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + GHMmean_sc *synanthrope + 
+               (1|family) + (1|family:species), 
+            data = modelingDF, family = Gamma(link = "log"),
+            control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+GHM.urban <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + GHMmean_sc + 
+                     (1|family) + (1|family:species), 
+                   data = urbanbirds, family = Gamma(link = "log"))
+GHM.nonurban <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + GHMmean_sc + 
+                        (1|family) + (1|family:species), 
+                      data = nonurbanbirds, family = Gamma(link = "log"))
+  
+NPP.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + NPPmean_sc + 
+                                  (1|family) + (1|family:species), 
+                                data = modelingDF, family = Gamma(link = "log"))
+mintemp.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + mintempmean_sc + 
+                     (1|family) + (1|family:species), 
+                   data = modelingDF, family = Gamma(link = "log"))
+meantemp.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + meantempmean_sc + 
+                     (1|family) + (1|family:species), 
+                   data = modelingDF, family = Gamma(link = "log"))
+maxtemp.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + maxtempmean_sc + 
+                     (1|family) + (1|family:species), 
+                   data = modelingDF, family = Gamma(link = "log"))
+precip.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + precipmean_sc + 
+                        (1|family) + (1|family:species), 
+                      data = modelingDF, family = Gamma(link = "log"))
+ai.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + aggregationidx_sc + 
+                    (1|family) + (1|family:species), 
+                  data = modelingDF, family = Gamma(link = "log"))
+
+all.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + GHMmean_sc + 
+                     NPPmean_sc + mintempmean_sc + meantempmean_sc + maxtempmean_sc +
+                     precipmean_sc + aggregationidx_sc +
+                     (1|family) + (1|family:species), 
+                   data = modelingDF, family = Gamma(link = "log"))
+
+
+
+summary(bcr.model)
+summary(GHM.model)
+allFit(GHM.model)
+summary(GHM.urban)
+summary(GHM.nonurban)
+summary(NPP.model)
+summary(mintemp.model)
+summary(meantemp.model)
+summary(maxtemp.model)
+summary(precip.model)
+summary(ai.model)
+summary(aiurban.model)
+summary(all.model)
+
 
 ranefs.familyspp <- data.frame(ranef(m1)[[1]]) #individual's deviation from the population-level (fixed-effect) coefficient
 hist(ranefs.familyspp[,1], main = colnames(ranefs.familyspp)[1], breaks = 30)
@@ -185,14 +402,34 @@ hist(ranefs.spp[,1], main = colnames(ranefs.spp)[1], breaks = 30)
 
 
 
-fixef(m1)
+fixef(bcr.model)[1:26]
 ranef(m1)
-gsub(x = names(fixef(m1))[1:26], pattern = "bcr", replacement = "")
-fixedef <- data.frame(BCR=gsub(x = names(fixef(m1))[1:26], pattern = "bcr", replacement = ""), beta=exp(fixef(m1))[1:26])
+gsub(x = names(fixef(bcr.model))[1:26], pattern = "bcr", replacement = "")
+fixedef <- data.frame(BCR=gsub(x = names(fixef(bcr.model))[1:26], pattern = "bcr", replacement = ""), beta=exp(fixef(bcr.model))[1:26])
 bcrstudyarea <- left_join(BCRs, fixedef)
 bcrstudyarea$BCR[which(is.na(bcrstudyarea$beta))]
 plot(bcrstudyarea["beta"], reset = FALSE)
 plot(st_geometry(st_transform(us_states, crs=st_crs(bcrstudyarea))),  lwd = 2.5, add=TRUE)
+
+ggplot() +
+  geom_sf(data=bcrstudyarea, aes(fill=beta)) +
+  geom_sf(data=lower48, fill=NA, lwd=0.5) +
+  scale_fill_distiller(type = "div", palette = "Spectral") +
+  theme_void() +
+  theme(legend.position = "bottom") +
+  labs(fill=expression(beta)) +
+  theme(legend.key.width = unit(4, "cm"),
+        legend.title = element_text(size = 24, face = "bold"),
+        plot.title = element_text(hjust = 0.5, size = 30))
+
+ggsave(filename = "./Final_Project/BCRresults.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
 
 st_write(bcrstudyarea, "./bcrstudyarea.shp")
 
@@ -211,6 +448,105 @@ check_convergence(m1)
 check_overdispersion(m1)
 check_zeroinflation(m1)
 check_singularity(m1)
+
+
+#########################################################################################################
+####                                       by species                                               #####
+#########################################################################################################
+spplist <- unique(modelingDF$species)
+
+mintemp.sppmodels <- lapply(spplist, function (sp) { spdf <- modelingDF%>%filter(species == sp) 
+glm(SOE ~ 0 + habitattype +  mintempmean_sc , 
+      data = spdf, family = Gamma(link = "log"))})
+names(mintemp.sppmodels) <- spplist
+
+betasmintemp <- sapply(mintemp.sppmodels, function (m) coef(m)[4])
+hist(betasmintemp)
+mean(betasmintemp, na.rm=T)
+
+
+
+#########################################################################################################
+####                                      ghm                                                   #####
+#########################################################################################################
+modelingDF <- left_join(regionsandtraits, BCRS.envcovs2, by=join_by("bcr"=="BCR"))
+table(is.na(modelingDF$precip_bio12_stdDev))
+#remove GEE band name from column name
+colnames(modelingDF)[53:64] <- gsub(x = colnames(modelingDF)[53:64], pattern = "_[^_]*_", replacement = "")
+modelingDF <- modelingDF%>%mutate(across(.cols = contains(c("aggregation", "aiurba","mean", "stdDev")), ~scale(.x), .names = "{.col}_sc"))
+modelingDF$synanthrope <- ifelse(modelingDF$habitat == "Human Modified", 1, 0)
+
+ghm.model <- glm(selected_developed_low_intensity ~  GHMmean_sc * synanthrope, 
+                       data = modelingDF, family = Gamma(link = "log"))
+summary(ghm.model)
+
+library(marginaleffects)
+plotdf <- plot_predictions(GHM.model, condition = c("GHMmean_sc", "synanthrope"), re.form = NA, draw=FALSE)
+ggplot(plotdf, aes(x=GHMmean_sc, y=estimate, color=synanthrope, group=synanthrope)) + geom_line(lwd=2) +
+  geom_ribbon(aes(ymin=conf.low, ymax=conf.high, fill=synanthrope), alpha=0.7, lwd=2) +
+  scale_fill_brewer(palette="Set2", 
+                    labels = c(
+                      "1" = "Yes",
+                      "0" = "No"
+                    )) +
+  scale_color_brewer(palette="Set2",
+                     labels = c(
+                       "1" = "Yes",
+                       "0" = "No"
+                     )) +
+  labs(y="SoE",
+       color="Urban Adapted",
+       fill="Urban Adapted",
+       x= "Global Human Modification") +
+  theme(
+    panel.background = element_blank(),
+    axis.line = element_line(color = "black"), # Optional: adds black axis lines back
+    axis.title = element_text(size = 28, face = "bold"),
+    axis.text = element_text(size = 22),
+    legend.title = element_text(size = 28, face = "bold"),
+    legend.text = element_text(size = 22),
+    # Size of the colored boxes/symbols in the legend
+    legend.key.size = unit(2, "cm") 
+  ) + 
+  guides(fill = guide_legend(reverse = TRUE),
+         color = guide_legend(reverse = TRUE))
+
+ggsave(filename = "./Final_Project/GHMplot.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+
+mintempplotdf <- plot_predictions(mintemp.model, condition = c("mintempmean_sc"), re.form = NA, draw=FALSE)
+mintempplotdf$temperature <- mintempplotdf$mintempmean_sc * sd(modelingDF$mintempmean) + mean(modelingDF$mintempmean)
+ggplot(mintempplotdf, aes(x=temperature, y=estimate), color="#66C2A5") + geom_line(lwd=2) +
+  geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill="#66C2A5", alpha=0.7, lwd=2) +
+  labs(y="SoE",
+       x= "Minimum Temperature(\u00B0C)") +
+  theme(
+    panel.background = element_blank(),
+    axis.line = element_line(color = "black"), # Optional: adds black axis lines back
+    axis.title = element_text(size = 28, face = "bold"),
+    axis.text = element_text(size = 22)
+  )
+
+ggsave(filename = "./Final_Project/mintempplot.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
+
+
+
+
+
+
+
 ######################################################scrap##############################################
 # Check sample sizes across BCR and habitat combinations
 table(sppmanyregionslong$bcr, sppmanyregionslong$habitattype)
@@ -259,3 +595,8 @@ ncell(r_sub)
 
 PasseriformesEast <- regionsandtraits%>%filter(bcr %in% unique(bcreast$BCR) & order == "Passeriformes")%>%
   pivot_longer(., cols=starts_with("mscale"), names_to = "habitattype", names_prefix = "mscale_", values_to = "SOE")%>%drop_na()
+
+
+
+plotdf <- plot_predictions(GHM.model, condition = c("GHMmean_sc", "synanthrope"), re.form = NA, draw=FALSE)
+range(plotdf$GHMmean_sc)
