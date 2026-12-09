@@ -371,11 +371,13 @@ ai.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + aggr
                     (1|family) + (1|family:species), 
                   data = modelingDF, family = Gamma(link = "log"))
 
-all.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + GHMmean_sc + 
-                     NPPmean_sc + mintempmean_sc + meantempmean_sc + maxtempmean_sc +
-                     precipmean_sc + aggregationidx_sc +
+all.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + 
+                     GHMmean_sc * synanthrope + 
+                      mintempmean_sc + 
+                      aggregationidx_sc +
                      (1|family) + (1|family:species), 
-                   data = modelingDF, family = Gamma(link = "log"))
+                   data = modelingDF, family = Gamma(link = "log"),
+                   control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
 
 
 
@@ -441,13 +443,20 @@ mse <- mean(residuals(m1, type = "response")^2)
 mse
 
 model_performance(m0)
-model_performance(m1)
-model_performance(m2)
+model_performance(bcr.model)
+model_performance(GHM.model)
+model_performance(mintemp.model)
+model_performance(ai.model)
+model_performance(bcr.model)$RMSE
+model_performance(all.model)
 r2(m1)
 check_convergence(m1)
 check_overdispersion(m1)
 check_zeroinflation(m1)
 check_singularity(m1)
+RMSEs <- sapply(list(bcr.model, GHM.model, mintemp.model, ai.model, all.model), function(x) model_performance(x)$RMSE)
+names(RMSEs) <- c("Bird\nConservation\nRegion", "Global\nHuman\nModification", "Minimum\nTemperature", "Aggregation\nIndex", "Global")
+
 
 
 #########################################################################################################
@@ -541,6 +550,26 @@ ggsave(filename = "./Final_Project/mintempplot.tiff",
        bg="white",
        dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
 
+aiplotdf <- plot_predictions(ai.model, condition = c("aggregationidx_sc"), re.form = NA, draw=FALSE)
+
+ggplot(aiplotdf, aes(x=aggregationidx_sc, y=estimate), color="#FC8D62") + geom_line(lwd=2) +
+  geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill="#FC8D62", alpha=0.7, lwd=2) +
+  labs(y="SoE",
+       x= "Aggregation Index") +
+  theme(
+    panel.background = element_blank(),
+    axis.line = element_line(color = "black"), # Optional: adds black axis lines back
+    axis.title = element_text(size = 28, face = "bold"),
+    axis.text = element_text(size = 22)
+  )
+
+ggsave(filename = "./Final_Project/aiplot.tiff",
+       device = "tiff", # tiff or pdf for saving publication-quality figures
+       width = 14, # define the width of the plot in your units of choice
+       height = 12, # define the height of the plot in your units of choice
+       units = "in", # define your units of choice ("in" stands for inches)
+       bg="white",
+       dpi = 400) # you can control exactly how many dots per inches your plot has, which comes in
 
 
 

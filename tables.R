@@ -111,3 +111,76 @@ pub_table
  # gtsave(pub_table, "gamma_fixed_effects.docx")
  # gtsave(pub_table, "gamma_fixed_effects.png", zoom = 3) # High-res for slides
  
+ 
+ 
+ # 1. Your named vector of RMSE values
+ rmse_vec <- c(
+   "Bird\nConservation\nRegion" = 6969.148,
+   "Global\nHuman\nModification" = 7144.796,
+   "Minimum\nTemperature" = 7104.076,
+   "Aggregation\nIndex" = 7114.520,
+   "Global" = 7084.962
+ )
+ 
+ # 2. Clean names, sort lowest-to-highest RMSE, and compute differences
+ rmse_df <- tibble(
+   Model = str_replace_all(names(rmse_vec), "\n", " "),
+   RMSE = as.numeric(rmse_vec)
+ ) |>
+   arrange(RMSE) |>
+   mutate(
+     dRMSE = RMSE - min(RMSE)
+   )
+ 
+ # 3. Build the publication-ready table
+ rmse_table <- rmse_df |>
+   gt() |>
+   tab_header(
+     title = md("RMSE across candidate models evaluating drivers of `SoE`.")
+   ) |>
+   cols_label(
+     dRMSE = md("&Delta;RMSE")
+   ) |>
+   fmt_number(columns = RMSE, decimals = 2) |>
+   fmt(
+     columns = dRMSE,
+     fns = function(x) ifelse(x == 0, "0.00", sprintf("+%.2f", x))
+   ) |>
+   tab_style(
+     style = cell_text(weight = "bold"),
+     locations = cells_body(rows = 1)
+   )|>
+   tab_options(
+     table.border.top.width = px(2),
+     table.border.bottom.width = px(2),
+     column_labels.border.bottom.width = px(1.5),
+     table_body.hlines.width = px(0)
+   )
+
+ rmse_table 
+ 
+ library(ebirdst)
+ library(geodata)
+ library(sf)
+ library(dplyr)
+ 
+ NAshape <- st_read("C:\\Users\\eliwi\\Documents\\GeoSpatial\\ne_10m_admin_0_countries.shp")
+ NAshape <- NAshape%>% filter(SOVEREIGNT %in% c("Mexico", "Canada", "United States of America") & TYPE != "Dependency")
+ plot(st_geometry(NAshape))
+ set_ebirdst_access_key("9630c184-74db-4be6-ba63-fcdbf71600da")
+ ebirdst_download_status(species = "carwre", download_ranges = TRUE, download_abundance = FALSE)
+ carwrerange <- load_ranges(species = "carwre", resolution = "9km", smoothed = TRUE)
+ plot(carwrerange)
+ ebirdst_download_status(species = "treswa", download_ranges = TRUE, download_abundance = FALSE)
+ treswarange <- load_ranges(species = "treswa", resolution = "9km", smoothed = TRUE)
+ treswarange <- treswarange%>%filter(season=="breeding")
+ treswarange
+ 
+ ggplot() +
+   geom_sf(data=carwrerange, fill="#8DA0CB") +
+   geom_sf(data=treswarange, fill="#E78AC3") +
+   geom_sf(data=NAshape, fill=NA) +
+   theme_void()
+   
+ 
+  
