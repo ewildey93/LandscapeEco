@@ -341,7 +341,7 @@ summary(emm, type = "response")
 
 
 
-GHM.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index + GHMmean_sc *synanthrope + 
+GHM.model <- glmer(SOE ~ 0 + habitattype +  GHMmean_sc *synanthrope + 
                (1|family) + (1|family:species), 
             data = modelingDF, family = Gamma(link = "log"),
             control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
@@ -383,6 +383,7 @@ all.model <- glmer(SOE ~ 0 + habitattype + ecological_specialization_index +
 
 summary(bcr.model)
 summary(GHM.model)
+check_collinearity(GHM.model)
 allFit(GHM.model)
 summary(GHM.urban)
 summary(GHM.nonurban)
@@ -629,3 +630,6 @@ PasseriformesEast <- regionsandtraits%>%filter(bcr %in% unique(bcreast$BCR) & or
 
 plotdf <- plot_predictions(GHM.model, condition = c("GHMmean_sc", "synanthrope"), re.form = NA, draw=FALSE)
 range(plotdf$GHMmean_sc)
+
+
+ggplot(modelingDF, aes(x=as.factor(synanthrope), y=ecological_specialization_index)) + geom_boxplot()

@@ -1,6 +1,6 @@
 library(dplyr)
 library(gt)
-
+library(ggplot2)
 # 1. Run anova and extract values dynamically from your actual model objects
 lrt <- anova(m1, bcr.model)
 
@@ -19,7 +19,7 @@ tbl_df <- tibble(
 pub_table <- tbl_df |>
   gt() |>
   tab_header(
-    title = md("Likelihood ratio test comparing GLMMs evaluating the effect of Bird Conservation Region (`bcr`) on `SoE`.")
+    title = md("**Table 1** Likelihood ratio test comparing GLMMs evaluating the effect of Bird Conservation Region (`bcr`) on `SoE`.")
   ) |>
   cols_label(
     k = md("*k*"),
@@ -65,7 +65,7 @@ pub_table
    tail(3) %>%
    mutate(
      # Replace with your actual publication-ready predictor names
-     term = c("GHM", "synanthrope", "GHM * Synanthrope"),
+     term = c("GHM", "Synanthrope", "GHM * Synanthrope"),
      # Combine lower and upper 95% CI into a single clean column
      ci = sprintf("[%.2f, %.2f]", conf.low, conf.high)
    ) %>%
@@ -97,7 +97,7 @@ pub_table
      columns = c(estimate, ci, p.value)
    ) %>%
    tab_header(
-     title = "Fixed Effects for GHM Model"
+     title = md("**Table 2** Fixed Effects for GHM Model")
    ) %>%
    tab_source_note(
      source_note = "Note: CI = confidence interval."
@@ -164,9 +164,20 @@ pub_table
  library(sf)
  library(dplyr)
  
- NAshape <- st_read("C:\\Users\\eliwi\\Documents\\GeoSpatial\\ne_10m_admin_0_countries.shp")
- NAshape <- NAshape%>% filter(SOVEREIGNT %in% c("Mexico", "Canada", "United States of America") & TYPE != "Dependency")
- plot(st_geometry(NAshape))
+ library(rnaturalearth)
+ 
+ # 1. Load 1:50m Natural Earth countries and filter for US & Canada
+ na_countries <- ne_countries(scale = 50, country = c("United States of America", "Canada", "Mexico"), returnclass = "sf")
+ 
+ na_mainland <- na_countries %>%
+   st_cast("POLYGON") %>%
+   mutate(area = st_area(.)) %>%
+   group_by(admin) %>%
+   slice_max(area, n = 1) %>% # Keeps only the largest polygon per country
+   ungroup() %>%
+   st_transform(st_crs(treswarange))
+ # Quick plot check
+ plot(st_geometry(na_mainland))
  set_ebirdst_access_key("9630c184-74db-4be6-ba63-fcdbf71600da")
  ebirdst_download_status(species = "carwre", download_ranges = TRUE, download_abundance = FALSE)
  carwrerange <- load_ranges(species = "carwre", resolution = "9km", smoothed = TRUE)
@@ -175,12 +186,26 @@ pub_table
  treswarange <- load_ranges(species = "treswa", resolution = "9km", smoothed = TRUE)
  treswarange <- treswarange%>%filter(season=="breeding")
  treswarange
+ birdranges <- rbind(carwrerange, treswarange)
  
  ggplot() +
-   geom_sf(data=carwrerange, fill="#8DA0CB") +
-   geom_sf(data=treswarange, fill="#E78AC3") +
-   geom_sf(data=NAshape, fill=NA) +
-   theme_void()
+   geom_sf(data=birdranges, aes(fill=common_name)) +
+   geom_sf(data=na_mainland, fill=NA) +
+   labs(fill = "Bird Species") +
+   scale_color_brewer(palette="Set2") +
+   theme_void() +
+   theme(
+     panel.background = element_blank(),
+     legend.title = element_text(size = 28, face = "bold"),
+     legend.text = element_text(size = 22),
+     # Size of the colored boxes/symbols in the legend
+     legend.key.size = unit(2, "cm") 
+   ) 
    
- 
-  
+ ggsave(filename = "./Final_Project/BirdRanges.tiff",
+        device = "tiff", # tiff or pdf for saving publication-quality figures
+        width = 14, # define the width of the plot in your units of choice
+        height = 12, # define the height of the plot in your units of choice
+        units = "in", # define your units of choice ("in" stands for inches)
+        bg="white",
+        dpi = 400)
